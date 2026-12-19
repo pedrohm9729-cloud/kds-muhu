@@ -22,6 +22,9 @@ const val PUERTO_BARRA = 9101
 const val PUERTO_WEB = 8080
 private const val TAG = "KDS"
 
+/** Firmas de los últimos tickets (compartido entre la impresora de cocina y la de barra). */
+private val recientes = HashMap<String, Long>()
+
 /** Impresora virtual: recibe los tickets ESC/POS que el POS envía al puerto 9100 (cocina) o 9101 (barra). */
 class ServidorImpresora(private val estado: Estado, private val capturas: File,
                         private val puerto: Int = PUERTO_IMPRESORA, private val barra: Boolean = false) {
@@ -78,6 +81,22 @@ class ServidorImpresora(private val estado: Estado, private val capturas: File,
 
         val texto = try { Parser.escposATexto(data) } catch (_: Exception) { String(data, Charsets.ISO_8859_1) }
         val p = try { Parser.parsear(texto) } catch (_: Exception) { Parseada() }
+        // Mismo ticket repetido (Wally lo mandó dos veces: dos impresoras con la misma IP, reimpresión o reintento):
+        // si llega idéntico dentro de 3 minutos, se ignora para que la comanda no salga duplicada.
+        if (p.items.isNotEmpty() || p.cancelados.isNotEmpty()) {
+            val firma = texto.lines().map { it.trim() }.filter { it.isNotEmpty() }.joinToString("\n")
+            val ahora = System.currentTimeMillis()
+            val repetido = synchronized(recientes) {
+                recientes.entries.removeIf { ahora - it.value > 180_000 }
+                val r = recientes.containsKey(firma)
+                if (!r) recientes[firma] = ahora
+                r
+            }
+            if (repetido) {
+                estado.registrarRecepcion(origen, data.size, p, "Duplicado ignorado (Wally lo mandó 2 veces)")
+                return
+            }
+        }
         if (p.items.isEmpty() && p.cancelados.isEmpty()) {
             val lineas = texto.lines().map { it.trim() }.filter { it.isNotEmpty() }
             if (lineas.isEmpty() || lineas.any { it.uppercase().contains("ANCHO") }) {   // prueba de Wally
